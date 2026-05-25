@@ -39,6 +39,8 @@ class AVMediaPlayerProxy: VideoMediaPlayerProxy {
     private var timeObserver: Any!
     private var managerItemObserver: AnyCancellable?
     private var managerStateObserver: AnyCancellable?
+    private var pendingSubtitleStreamIndex: Int?
+    private var subtitleSelectionTask: Task<Void, Never>?
 
     weak var manager: MediaPlayerManager? {
         didSet {
@@ -76,6 +78,7 @@ class AVMediaPlayerProxy: VideoMediaPlayerProxy {
     init() {
         self.player = AVPlayer()
         self.avPlayerLayer = AVPlayerLayer(player: player)
+        self.player.appliesMediaSelectionCriteriaAutomatically = false
 
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 1, preferredTimescale: 1000),
@@ -123,7 +126,11 @@ class AVMediaPlayerProxy: VideoMediaPlayerProxy {
     // TODO: complete
     func setRate(_ rate: Float) {}
     func setAudioStream(_ stream: MediaStream) {}
-    func setSubtitleStream(_ stream: MediaStream) {}
+
+    func setSubtitleStream(_ stream: MediaStream) {
+        pendingSubtitleStreamIndex = stream.index
+        updateSubtitleSelection()
+    }
 
     func setAspectFill(_ aspectFill: Bool) {
         avPlayerLayer.videoGravity = aspectFill ? .resizeAspectFill : .resizeAspect
@@ -156,15 +163,20 @@ extension AVMediaPlayerProxy {
             timeControlStatusObserver.invalidate()
             self.timeControlStatusObserver = nil
         }
+
+        subtitleSelectionTask?.cancel()
+        subtitleSelectionTask = nil
     }
 
     private func playNew(item: MediaPlayerItem) {
         let baseItem = item.baseItem
+        pendingSubtitleStreamIndex = item.selectedSubtitleStreamIndex
 
         let newAVPlayerItem = AVPlayerItem(url: item.url)
         newAVPlayerItem.externalMetadata = item.baseItem.avMetadata
 
         player.replaceCurrentItem(with: newAVPlayerItem)
+        updateSubtitleSelection()
 
         // TODO: protect against paused
 //        rateObserver = player.observe(\.rate, options: [.new, .initial]) { _, value in
@@ -201,6 +213,7 @@ extension AVMediaPlayerProxy {
                 }
             case .none, .readyToPlay, .unknown:
                 let startSeconds = max(.zero, (baseItem.startSeconds ?? .zero) - Duration.seconds(Defaults[.VideoPlayer.resumeOffset]))
+                self.updateSubtitleSelection()
 
                 self.player.seek(
                     to: CMTimeMake(
@@ -216,6 +229,75 @@ extension AVMediaPlayerProxy {
             @unknown default: ()
             }
         }
+    }
+
+    private func updateSubtitleSelection() {
+        subtitleSelectionTask?.cancel()
+
+        guard player.currentItem != nil else { return }
+
+        subtitleSelectionTask = Task { [weak self] in
+            await self?.selectPendingSubtitleStream()
+        }
+    }
+
+    private func selectPendingSubtitleStream() async {
+        guard let playerItem = player.currentItem else { return }
+
+        let group: AVMediaSelectionGroup?
+        do {
+            group = try await playerItem.asset.loadMediaSelectionGroup(for: .legible)
+        } catch {
+            manager?.logger.warning("Unable to load AVPlayer subtitle tracks: \(error.localizedDescription)")
+            return
+        }
+
+        guard !Task.isCancelled, player.currentItem === playerItem else { return }
+        guard let group else { return }
+
+        guard let streamIndex = pendingSubtitleStreamIndex, streamIndex >= 0 else {
+            playerItem.select(nil, in: group)
+            return
+        }
+
+        guard let subtitleStreams = manager?.playbackItem?.subtitleStreams,
+              let streamOffset = subtitleStreams.firstIndex(where: { $0.index == streamIndex })
+        else {
+            playerItem.select(nil, in: group)
+            return
+        }
+
+        let stream = subtitleStreams[streamOffset]
+        let option = subtitleOption(for: stream, streamOffset: streamOffset, in: group)
+        playerItem.select(option, in: group)
+    }
+
+    private func subtitleOption(
+        for stream: MediaStream,
+        streamOffset: Int,
+        in group: AVMediaSelectionGroup
+    ) -> AVMediaSelectionOption? {
+        let candidates = [
+            stream.displayTitle,
+            stream.title,
+            stream.language,
+        ]
+            .compactMap { $0?.lowercased() }
+
+        if let matchingOption = group.options.first(where: { option in
+            let optionCandidates = [
+                option.displayName,
+                option.extendedLanguageTag,
+                option.locale?.identifier,
+            ]
+                .compactMap { $0?.lowercased() }
+
+            return optionCandidates.contains { candidates.contains($0) }
+        }) {
+            return matchingOption
+        }
+
+        return group.options[safe: streamOffset]
     }
 }
 
